@@ -1162,6 +1162,9 @@
 .zalo .z-bubble.mine :is(p a, .z-shared-link, .tg-pinned-badge) { color: #a5c3ff; }
 .zalo .z-bubble.z-sending { opacity: .75; font-style: italic; }
 .zalo .z-bubble.z-sending::after { content: " ◷"; }
+.zalo .z-bubble.z-failed { opacity: .85; outline: 1px solid #d9534f; }
+.zalo .z-failed-bar { margin-top: 4px; font-size: 12px; color: #d9534f; }
+.zalo .z-failed-bar button { margin-left: 6px; font-size: 12px; cursor: pointer; }
 @keyframes z-arrive { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 .zalo .z-bubble.z-arrive { animation: z-arrive .18s cubic-bezier(.2, .8, .2, 1); }
 @media (prefers-reduced-motion: reduce) {

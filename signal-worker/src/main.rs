@@ -52,14 +52,17 @@ fn user_text(e: &anyhow::Error, fallback: &str) -> String {
 /// stall message reception or other commands.
 async fn outbound(m: &mut Client, t: &Thread, q: &Value) -> Result<()> {
     let detail = &q["detail"];
-    let ts = now();
+    let ts = send_ts(q);
+    let caption = q["text"].as_str().filter(|s| !s.trim().is_empty());
+    if already_sent(m, t, ts, caption).await {
+        return Ok(());
+    }
     let mut d = DataMessage {
         timestamp: Some(ts),
         ..Default::default()
     };
     apply_options(&mut d, detail);
     d.quote = quote(m, t, detail).await;
-    let caption = q["text"].as_str().filter(|s| !s.trim().is_empty());
     if q["op"] == "send" {
         d.body = Some(caption.ok_or_else(|| user("Tin nhắn trống"))?.into());
         return deliver_with_retry(m, t, d, ts).await;
@@ -123,15 +126,39 @@ async fn outbound(m: &mut Client, t: &Thread, q: &Value) -> Result<()> {
     deliver_with_retry(m, t, d, ts).await
 }
 
+/// The UI picks the timestamp so a resend reuses it and Signal apps drop the copy.
+fn send_ts(q: &Value) -> u64 {
+    let now = now();
+    q["detail"]["clientTs"]
+        .as_u64()
+        .filter(|ts| ts.abs_diff(now) <= 24 * 3600 * 1000)
+        .unwrap_or(now)
+}
+
+/// Presage stores a sent message only after the server accepted it.
+async fn already_sent(m: &Client, t: &Thread, ts: u64, body: Option<&str>) -> bool {
+    let me: ServiceId = m.registration_data().service_ids.aci().into();
+    let stored = m.store().message(t, ts).await.ok().flatten();
+    own_copy(stored.as_ref(), me, body)
+}
+fn own_copy(c: Option<&Content>, me: ServiceId, body: Option<&str>) -> bool {
+    c.is_some_and(|c| c.metadata.sender == me && data(c).is_some_and(|d| d.body.as_deref() == body))
+}
+
+/// A busy loop delays both clocks equally; only a sleep moves wall time alone.
+fn slept(wall: Duration, mono: Duration) -> bool {
+    wall > mono + Duration::from_secs(10)
+}
+
 async fn deliver_with_retry(m: &mut Client, t: &Thread, d: DataMessage, ts: u64) -> Result<()> {
-    match tokio::time::timeout(Duration::from_secs(12), deliver(m, t, d.clone(), ts)).await {
-        Ok(Ok(())) => Ok(()),
-        _ => {
-            // Stale socket after sleep/network hop: give presage one retry on a fresh socket.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            deliver(m, t, d, ts).await
-        }
+    let body = d.body.clone();
+    let first = tokio::time::timeout(Duration::from_secs(25), deliver(m, t, d.clone(), ts)).await;
+    if matches!(first, Ok(Ok(()))) || already_sent(m, t, ts, body.as_deref()).await {
+        return Ok(());
     }
+    // Stale socket after sleep or a network hop. Same timestamp, so a copy that got through is dropped.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    deliver(m, t, d, ts).await
 }
 
 /// Build a reply quote from the stored original. Signal drops quotes whose
@@ -863,13 +890,6 @@ impl Inbox {
         let id = q["id"].as_str().unwrap_or("");
         let t = self.peers.get(id).context("Hội thoại không khả dụng")?;
         let detail = &q["detail"];
-        let d_ts = detail["ts"].as_u64();
-        let my_id = self.me.service_id_string();
-        let d_author = detail["author"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&my_id)
-            .to_string();
         match op {
             "open" | "history" | "read" => {
                 if op != "history" {
@@ -884,147 +904,20 @@ impl Inbox {
                         )
                         .await;
                 }
-                let ts = now();
-                let receipt = ContentBody::ReceiptMessage(presage::proto::ReceiptMessage {
-                    r#type: Some(presage::proto::receipt_message::Type::Read as i32),
-                    timestamp: d_ts.into_iter().collect(),
-                });
-                if let Thread::Contact(s) = t {
-                    let _ = m.send_message(*s, receipt, ts).await;
-                }
-            }
-            "react" => {
-                let ts = now();
-                let target = d_ts.context("Thiếu tin đích")?;
-                let emoji = detail["emoji"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .context("Thiếu emoji")?
-                    .to_string();
-                let d = DataMessage {
-                    timestamp: Some(ts),
-                    reaction: Some(Reaction {
-                        emoji: Some(emoji),
-                        remove: Some(detail["remove"].as_bool().unwrap_or(false)),
-                        target_author_aci: Some(d_author),
-                        target_sent_timestamp: Some(target),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                };
-                deliver(m, t, d, ts).await?;
-            }
-            "delete" => {
-                let ts = now();
-                let target = d_ts.context("Thiếu tin đích")?;
-                let d = DataMessage {
-                    timestamp: Some(ts),
-                    delete: Some(Delete {
-                        target_sent_timestamp: Some(target),
-                    }),
-                    ..Default::default()
-                };
-                deliver(m, t, d, ts).await?;
-            }
-            "forward" => {
-                let ts = now();
-                let body = q["text"].as_str().unwrap_or("");
-                ensure!(!body.trim().is_empty(), "Tin chuyển tiếp trống");
-                let d = DataMessage {
-                    timestamp: Some(ts),
-                    body: Some(body.into()),
-                    flags: Some(8),
-                    ..Default::default()
-                };
-                deliver(m, t, d, ts).await?;
-            }
-            "pin" | "unpin" => {
-                let ts = now();
-                let target = d_ts.context("Thiếu tin đích")?;
-                let mut d = DataMessage {
-                    timestamp: Some(ts),
-                    ..Default::default()
-                };
-                if op == "pin" {
-                    d.pin_message = Some(PinMessage {
-                        target_sent_timestamp: Some(target),
-                        pin_duration: Some(pin_message::PinDuration::PinDurationForever(true)),
-                        ..Default::default()
+                // An empty receipt tells the sender nothing; skip the network round trip.
+                if let (Thread::Contact(s), Some(target)) = (t, detail["ts"].as_u64()) {
+                    let receipt = ContentBody::ReceiptMessage(presage::proto::ReceiptMessage {
+                        r#type: Some(presage::proto::receipt_message::Type::Read as i32),
+                        timestamp: vec![target],
                     });
-                } else {
-                    d.unpin_message = Some(UnpinMessage {
-                        target_sent_timestamp: Some(target),
-                        ..Default::default()
+                    let (mut m, s) = (m.clone(), *s);
+                    tokio::task::spawn_local(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            m.send_message(s, receipt, now()),
+                        )
+                        .await;
                     });
-                }
-                deliver(m, t, d, ts).await?;
-            }
-            "edit" => {
-                let target = d_ts.context("Thiếu tin đích")?;
-                let ts = now().max(target.saturating_add(1));
-                let body = q["text"].as_str().unwrap_or("");
-                ensure!(!body.trim().is_empty(), "Nội dung trống");
-                let original = m
-                    .store()
-                    .message(t, target)
-                    .await?
-                    .context("Thiếu tin gốc")?;
-                ensure!(
-                    original.metadata.sender == self.me,
-                    "Không phải tin của bạn"
-                );
-                let source = data(&original).context("Tin không thể sửa")?;
-                ensure!(
-                    source.body.is_some() && !source.is_view_once() && text(&original).is_some(),
-                    "Tin không thể sửa"
-                );
-                let mut inner = DataMessage {
-                    timestamp: Some(ts),
-                    quote: source.quote.clone(),
-                    expire_timer: source.expire_timer,
-                    expire_timer_version: source.expire_timer_version,
-                    body: Some(body.into()),
-                    ..Default::default()
-                };
-                if let Thread::Group(g) = t {
-                    let group = m.store().group(*g).await?.context("Thiếu thông tin nhóm")?;
-                    inner.group_v2 = Some(GroupContextV2 {
-                        master_key: Some(g.to_vec()),
-                        revision: Some(group.revision),
-                        ..Default::default()
-                    });
-                }
-                let edit = EditMessage {
-                    target_sent_timestamp: Some(target),
-                    data_message: Some(inner),
-                };
-                match t {
-                    Thread::Contact(s) => {
-                        m.send_message(*s, ContentBody::EditMessage(edit), ts)
-                            .await?;
-                    }
-                    Thread::Group(g) => {
-                        m.send_message_to_group(g, ContentBody::EditMessage(edit), ts)
-                            .await?;
-                    }
-                }
-            }
-            "typing" => {
-                let ts = now();
-                let started = detail.as_bool().unwrap_or(true);
-                let action = if started {
-                    typing_message::Action::Started
-                } else {
-                    typing_message::Action::Stopped
-                };
-                let tm = TypingMessage {
-                    timestamp: Some(ts),
-                    action: Some(action as i32),
-                    group_id: None,
-                };
-                if let Thread::Contact(s) = t {
-                    m.send_message(*s, ContentBody::TypingMessage(tm), ts)
-                        .await?;
                 }
             }
             "search" => {
@@ -1099,101 +992,6 @@ impl Inbox {
                 .execute(&self.db)
                 .await?;
             }
-            "signalPollCreate" => {
-                let question = detail["question"].as_str().unwrap_or("").trim();
-                let options: Vec<String> = detail["options"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                            .filter(|s| !s.is_empty())
-                            .take(10)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ensure!(!question.is_empty() && options.len() >= 2, "Cần câu hỏi và ít nhất 2 lựa chọn");
-                let ts = now();
-                let mut d = DataMessage {
-                    timestamp: Some(ts),
-                    poll_create: Some(PollCreate {
-                        question: Some(question.to_owned()),
-                        allow_multiple: Some(detail["allowMultiple"].as_bool().unwrap_or(false)),
-                        options,
-                    }),
-                    ..Default::default()
-                };
-                apply_options(&mut d, detail);
-                deliver_with_retry(m, t, d, ts).await?;
-            }
-            "signalPollVote" => {
-                let target_ts = d_ts.context("Thiếu bình chọn")?;
-                let author = ServiceId::parse_from_service_id_string(&d_author)
-                    .unwrap_or(self.me);
-                let indexes: Vec<u32> = detail["indexes"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
-                    .unwrap_or_default();
-                let ts = now();
-                let d = DataMessage {
-                    timestamp: Some(ts),
-                    poll_vote: Some(PollVote {
-                        target_author_aci_binary: Some(author.service_id_binary()),
-                        target_sent_timestamp: Some(target_ts),
-                        option_indexes: indexes,
-                        vote_count: Some((ts / 1000) as u32),
-                    }),
-                    ..Default::default()
-                };
-                deliver_with_retry(m, t, d, ts).await?;
-            }
-            "signalPollEnd" => {
-                let target_ts = d_ts.context("Thiếu bình chọn")?;
-                let ts = now();
-                let d = DataMessage {
-                    timestamp: Some(ts),
-                    poll_terminate: Some(PollTerminate {
-                        target_sent_timestamp: Some(target_ts),
-                    }),
-                    ..Default::default()
-                };
-                deliver_with_retry(m, t, d, ts).await?;
-            }
-            "signalSendSticker" => {
-                let pack_id = hex::decode(detail["packId"].as_str().unwrap_or(""))
-                    .context("packId không hợp lệ")?;
-                let pack_key = hex::decode(detail["packKey"].as_str().unwrap_or(""))
-                    .context("packKey không hợp lệ")?;
-                let sticker_id = detail["stickerId"].as_u64().context("Thiếu stickerId")? as u32;
-                let emoji = detail["emoji"].as_str().map(str::to_string);
-                let bytes = m.download_sticker(&pack_id, &pack_key, sticker_id).await?;
-                let spec = AttachmentSpec {
-                    content_type: "image/webp".into(),
-                    length: bytes.len(),
-                    file_name: None,
-                    preview: None,
-                    voice_note: None,
-                    borderless: Some(true),
-                    width: Some(512),
-                    height: Some(512),
-                    caption: None,
-                    blur_hash: None,
-                };
-                let pointer = m.upload_attachment(spec, bytes).await??;
-                let ts = now();
-                let mut d = DataMessage {
-                    timestamp: Some(ts),
-                    sticker: Some(Sticker {
-                        pack_id: Some(pack_id),
-                        pack_key: Some(pack_key),
-                        sticker_id: Some(sticker_id),
-                        data: Some(pointer),
-                        emoji,
-                    }),
-                    ..Default::default()
-                };
-                apply_options(&mut d, detail);
-                deliver_with_retry(m, t, d, ts).await?;
-            }
             "signalGroupMembers" => {
                 let Thread::Group(mk) = t else {
                     return Ok(Value::Null);
@@ -1246,6 +1044,286 @@ impl Inbox {
         }
         Ok(Value::Null)
     }
+}
+
+/// Reactions, deletes, pins, edits, polls and stickers. Runs on its own queue
+/// so a slow network never stalls message reception.
+async fn action(m: &mut Client, me: ServiceId, t: &Thread, q: &Value) -> Result<()> {
+    let op = q["op"].as_str().unwrap_or("");
+    let detail = &q["detail"];
+    let d_ts = detail["ts"].as_u64();
+    let my_id = me.service_id_string();
+    let d_author = detail["author"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&my_id)
+        .to_string();
+    match op {
+        "react" => {
+            let ts = now();
+            let target = d_ts.context("Thiếu tin đích")?;
+            let emoji = detail["emoji"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Thiếu emoji")?
+                .to_string();
+            let d = DataMessage {
+                timestamp: Some(ts),
+                reaction: Some(Reaction {
+                    emoji: Some(emoji),
+                    remove: Some(detail["remove"].as_bool().unwrap_or(false)),
+                    target_author_aci: Some(d_author),
+                    target_sent_timestamp: Some(target),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            deliver(m, t, d, ts).await?;
+        }
+        "delete" => {
+            let ts = now();
+            let target = d_ts.context("Thiếu tin đích")?;
+            let d = DataMessage {
+                timestamp: Some(ts),
+                delete: Some(Delete {
+                    target_sent_timestamp: Some(target),
+                }),
+                ..Default::default()
+            };
+            deliver(m, t, d, ts).await?;
+        }
+        "forward" => {
+            let ts = now();
+            let body = q["text"].as_str().unwrap_or("");
+            ensure!(!body.trim().is_empty(), "Tin chuyển tiếp trống");
+            let d = DataMessage {
+                timestamp: Some(ts),
+                body: Some(body.into()),
+                flags: Some(8),
+                ..Default::default()
+            };
+            deliver(m, t, d, ts).await?;
+        }
+        "pin" | "unpin" => {
+            let ts = now();
+            let target = d_ts.context("Thiếu tin đích")?;
+            let mut d = DataMessage {
+                timestamp: Some(ts),
+                ..Default::default()
+            };
+            if op == "pin" {
+                d.pin_message = Some(PinMessage {
+                    target_sent_timestamp: Some(target),
+                    pin_duration: Some(pin_message::PinDuration::PinDurationForever(true)),
+                    ..Default::default()
+                });
+            } else {
+                d.unpin_message = Some(UnpinMessage {
+                    target_sent_timestamp: Some(target),
+                    ..Default::default()
+                });
+            }
+            deliver(m, t, d, ts).await?;
+        }
+        "edit" => {
+            let target = d_ts.context("Thiếu tin đích")?;
+            let ts = now().max(target.saturating_add(1));
+            let body = q["text"].as_str().unwrap_or("");
+            ensure!(!body.trim().is_empty(), "Nội dung trống");
+            let original = m
+                .store()
+                .message(t, target)
+                .await?
+                .context("Thiếu tin gốc")?;
+            ensure!(
+                original.metadata.sender == me,
+                "Không phải tin của bạn"
+            );
+            let source = data(&original).context("Tin không thể sửa")?;
+            ensure!(
+                source.body.is_some() && !source.is_view_once() && text(&original).is_some(),
+                "Tin không thể sửa"
+            );
+            let mut inner = DataMessage {
+                timestamp: Some(ts),
+                quote: source.quote.clone(),
+                expire_timer: source.expire_timer,
+                expire_timer_version: source.expire_timer_version,
+                body: Some(body.into()),
+                ..Default::default()
+            };
+            if let Thread::Group(g) = t {
+                let group = m.store().group(*g).await?.context("Thiếu thông tin nhóm")?;
+                inner.group_v2 = Some(GroupContextV2 {
+                    master_key: Some(g.to_vec()),
+                    revision: Some(group.revision),
+                    ..Default::default()
+                });
+            }
+            let edit = EditMessage {
+                target_sent_timestamp: Some(target),
+                data_message: Some(inner),
+            };
+            match t {
+                Thread::Contact(s) => {
+                    m.send_message(*s, ContentBody::EditMessage(edit), ts)
+                        .await?;
+                }
+                Thread::Group(g) => {
+                    m.send_message_to_group(g, ContentBody::EditMessage(edit), ts)
+                        .await?;
+                }
+            }
+        }
+        "signalPollCreate" => {
+            let question = detail["question"].as_str().unwrap_or("").trim();
+            let options: Vec<String> = detail["options"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .take(10)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ensure!(!question.is_empty() && options.len() >= 2, "Cần câu hỏi và ít nhất 2 lựa chọn");
+            let ts = now();
+            let mut d = DataMessage {
+                timestamp: Some(ts),
+                poll_create: Some(PollCreate {
+                    question: Some(question.to_owned()),
+                    allow_multiple: Some(detail["allowMultiple"].as_bool().unwrap_or(false)),
+                    options,
+                }),
+                ..Default::default()
+            };
+            apply_options(&mut d, detail);
+            deliver_with_retry(m, t, d, ts).await?;
+        }
+        "signalPollVote" => {
+            let target_ts = d_ts.context("Thiếu bình chọn")?;
+            let author = ServiceId::parse_from_service_id_string(&d_author)
+                .unwrap_or(me);
+            let indexes: Vec<u32> = detail["indexes"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
+            let ts = now();
+            let d = DataMessage {
+                timestamp: Some(ts),
+                poll_vote: Some(PollVote {
+                    target_author_aci_binary: Some(author.service_id_binary()),
+                    target_sent_timestamp: Some(target_ts),
+                    option_indexes: indexes,
+                    vote_count: Some((ts / 1000) as u32),
+                }),
+                ..Default::default()
+            };
+            deliver_with_retry(m, t, d, ts).await?;
+        }
+        "signalPollEnd" => {
+            let target_ts = d_ts.context("Thiếu bình chọn")?;
+            let ts = now();
+            let d = DataMessage {
+                timestamp: Some(ts),
+                poll_terminate: Some(PollTerminate {
+                    target_sent_timestamp: Some(target_ts),
+                }),
+                ..Default::default()
+            };
+            deliver_with_retry(m, t, d, ts).await?;
+        }
+        "signalSendSticker" => {
+            let pack_id = hex::decode(detail["packId"].as_str().unwrap_or(""))
+                .context("packId không hợp lệ")?;
+            let pack_key = hex::decode(detail["packKey"].as_str().unwrap_or(""))
+                .context("packKey không hợp lệ")?;
+            let sticker_id = detail["stickerId"].as_u64().context("Thiếu stickerId")? as u32;
+            let emoji = detail["emoji"].as_str().map(str::to_string);
+            let bytes = m.download_sticker(&pack_id, &pack_key, sticker_id).await?;
+            let spec = AttachmentSpec {
+                content_type: "image/webp".into(),
+                length: bytes.len(),
+                file_name: None,
+                preview: None,
+                voice_note: None,
+                borderless: Some(true),
+                width: Some(512),
+                height: Some(512),
+                caption: None,
+                blur_hash: None,
+            };
+            let pointer = m.upload_attachment(spec, bytes).await??;
+            let ts = now();
+            let mut d = DataMessage {
+                timestamp: Some(ts),
+                sticker: Some(Sticker {
+                    pack_id: Some(pack_id),
+                    pack_key: Some(pack_key),
+                    sticker_id: Some(sticker_id),
+                    data: Some(pointer),
+                    emoji,
+                }),
+                ..Default::default()
+            };
+            apply_options(&mut d, detail);
+            deliver_with_retry(m, t, d, ts).await?;
+        }
+        _ => bail!("Lệnh Signal không hợp lệ"),
+    }
+    Ok(())
+}
+
+const ACTIONS: [&str; 10] = [
+    "react",
+    "delete",
+    "forward",
+    "pin",
+    "unpin",
+    "edit",
+    "signalPollCreate",
+    "signalPollVote",
+    "signalPollEnd",
+    "signalSendSticker",
+];
+
+/// One sender task: jobs run one at a time, in order, beside the receive loop.
+fn queue(client: &Client, me: ServiceId) -> tokio::sync::mpsc::UnboundedSender<(Thread, Value)> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Thread, Value)>();
+    let mut m = client.clone();
+    tokio::task::spawn_local(async move {
+        while let Some((t, q)) = rx.recv().await {
+            let op = q["op"].as_str().unwrap_or("");
+            let limit = Duration::from_secs(if op == "file" { 900 } else { 60 });
+            let job = async {
+                if matches!(op, "send" | "file") {
+                    outbound(&mut m, &t, &q).await
+                } else {
+                    action(&mut m, me, &t, &q).await
+                }
+            };
+            match tokio::time::timeout(limit, job).await {
+                Ok(Ok(())) => {
+                    reply(&q, Value::Null);
+                    emit("changed", Value::Null);
+                }
+                Ok(Err(e)) => {
+                    let fallback = if op == "edit" {
+                        "Signal chưa lưu được bản sửa. Kiểm tra kết nối và xem tin gốc còn có thể sửa không."
+                    } else {
+                        "Không gửi được Signal. Kiểm tra kết nối rồi thử lại."
+                    };
+                    emit("reply", json!({"seq":q["seq"],"error":user_text(&e, fallback)}));
+                }
+                Err(_) => emit(
+                    "reply",
+                    json!({"seq":q["seq"],"error":"Gửi Signal quá lâu. Kiểm tra mạng rồi thử lại."}),
+                ),
+            }
+        }
+    });
+    tx
 }
 
 async fn avatar(mut m: Client, t: Thread) -> Result<Value> {
@@ -1519,31 +1597,10 @@ async fn run() -> Result<()> {
     };
     // Preview downloads share a small pool; explicit saves bypass it.
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
-    // Sends run one at a time, in order, beside the receive loop.
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<(Thread, Value)>();
-    {
-        let mut m = client.clone();
-        tokio::task::spawn_local(async move {
-            while let Some((t, q)) = out_rx.recv().await {
-                let limit = Duration::from_secs(if q["op"] == "file" { 900 } else { 60 });
-                match tokio::time::timeout(limit, outbound(&mut m, &t, &q)).await {
-                    Ok(Ok(())) => {
-                        reply(&q, Value::Null);
-                        emit("changed", Value::Null);
-                    }
-                    Ok(Err(e)) => emit(
-                        "reply",
-                        json!({"seq":q["seq"],"error":user_text(&e,"Không gửi được Signal. Kiểm tra kết nối rồi thử lại.")}),
-                    ),
-                    Err(_) => emit(
-                        "reply",
-                        json!({"seq":q["seq"],"error":"Gửi Signal quá lâu. Kiểm tra mạng rồi thử lại."}),
-                    ),
-                }
-            }
-        });
-    }
-    let mut stream = Box::pin(client.receive_messages().await?);
+    // Text and files keep their order on one queue; reactions and edits never wait behind an upload.
+    let messages = queue(&client, me);
+    let actions = queue(&client, me);
+    let mut stream = Some(Box::pin(client.receive_messages().await?));
     let mut expiry = tokio::time::interval(Duration::from_secs(5));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Coalesce bursts during initial backlog sync (75ms, matching Signal Desktop's MessageReceiver batcher).
@@ -1552,38 +1609,63 @@ async fn run() -> Result<()> {
     // Detect macOS sleep/wake or silent half-open TCP drops every 15s (matching Signal Desktop's KeepAlive).
     let mut health = tokio::time::interval(Duration::from_secs(15));
     health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Wall time keeps running while the Mac sleeps, the monotonic clock does not.
     let mut last_wall = SystemTime::now();
+    let mut last_mono = tokio::time::Instant::now();
     let mut last_activity = tokio::time::Instant::now();
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let mut probing = false;
+    let mut strikes = 0u8;
+    let mut retry_at = tokio::time::Instant::now();
+    let mut backoff = 1u64;
     let mut reset_cooldown: HashMap<ServiceId, tokio::time::Instant> = HashMap::new();
     let mut dirty = false;
     let mut synced = false;
-    let mut reconnect_now = false;
+    macro_rules! disconnect {
+        () => {{
+            stream = None;
+            strikes = 0;
+            backoff = 1;
+            retry_at = tokio::time::Instant::now();
+            emit("signalHistory", json!("Đang kết nối lại Signal…"));
+        }};
+    }
     emit("ready", Value::Null);
     if let Some(message) = status {
         emit("signalHistory", json!(message));
     }
     loop {
-        if std::mem::take(&mut reconnect_now) {
-            emit("signalHistory", json!("Đang kết nối lại Signal…"));
-            let mut wait = 1u64;
-            stream = loop {
-                match tokio::time::timeout(Duration::from_secs(20), client.receive_messages()).await {
-                    Ok(Ok(s)) => {
-                        emit("signalHistory", json!(""));
-                        last_activity = tokio::time::Instant::now();
-                        last_wall = SystemTime::now();
-                        break Box::pin(s);
-                    }
-                    _ => {
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        wait = (wait * 2).min(15);
-                    }
-                }
-            };
-            synced = false;
-            dirty = true;
-        }
         tokio::select! {
+        // One attempt at a time, so commands keep flowing between retries.
+        _=tokio::time::sleep_until(retry_at), if stream.is_none() => {
+            match tokio::time::timeout(Duration::from_secs(15), client.receive_messages()).await {
+                Ok(Ok(s)) => {
+                    stream = Some(Box::pin(s));
+                    emit("signalHistory", json!(""));
+                    last_activity = tokio::time::Instant::now();
+                    backoff = 1;
+                    synced = false;
+                    dirty = true;
+                }
+                _ => {
+                    retry_at = tokio::time::Instant::now() + Duration::from_secs(backoff);
+                    backoff = (backoff * 2).min(15);
+                }
+            }
+        },
+        Some(ok)=probe_rx.recv()=>{
+            probing = false;
+            if ok {
+                last_activity = tokio::time::Instant::now();
+                strikes = 0;
+            } else {
+                // One slow answer on a weak network is not a dead socket.
+                strikes += 1;
+                if strikes >= 2 && stream.is_some() {
+                    disconnect!();
+                }
+            }
+        },
         _=expiry.tick()=>{
             if purge(&inbox.db).await? {
                 inbox.summaries.clear();
@@ -1592,22 +1674,29 @@ async fn run() -> Result<()> {
         },
         _=flush.tick()=>{if std::mem::take(&mut dirty) {emit("changed",Value::Null);}},
         _=health.tick()=>{
-            let wall = SystemTime::now();
-            let jumped = wall.duration_since(last_wall).unwrap_or_default() > Duration::from_secs(22);
-            last_wall = wall;
-            if jumped {
-                reconnect_now = true;
-            } else if last_activity.elapsed() >= Duration::from_secs(15) {
-                if tokio::time::timeout(Duration::from_secs(6), client.whoami()).await.is_ok_and(|r| r.is_ok()) {
-                    last_activity = tokio::time::Instant::now();
-                } else {
-                    reconnect_now = true;
-                }
+            let (wall, mono) = (SystemTime::now(), tokio::time::Instant::now());
+            let asleep = slept(
+                wall.duration_since(last_wall).unwrap_or_default(),
+                mono.duration_since(last_mono),
+            );
+            (last_wall, last_mono) = (wall, mono);
+            if stream.is_some() && asleep {
+                disconnect!();
+            } else if stream.is_some() && !probing && last_activity.elapsed() >= Duration::from_secs(15) {
+                probing = true;
+                let (m, tx) = (client.clone(), probe_tx.clone());
+                tokio::task::spawn_local(async move {
+                    let ok = tokio::time::timeout(Duration::from_secs(10), m.whoami())
+                        .await
+                        .is_ok_and(|r| r.is_ok());
+                    let _ = tx.send(ok);
+                });
             }
         },
-        item=stream.next()=>match item{
+        item=async { stream.as_mut().expect("guarded by precondition").next().await }, if stream.is_some() => match item{
         Some(Received::Content(c))=>{
             last_activity = tokio::time::Instant::now();
+            strikes = 0;
             match &c.body {
                 // Typing and delivery receipts change nothing in the list or history.
                 ContentBody::TypingMessage(tm)=>if tm.group_id.is_none() {
@@ -1644,6 +1733,7 @@ async fn run() -> Result<()> {
         },
         Some(Received::QueueEmpty)=>{
             last_activity = tokio::time::Instant::now();
+            strikes = 0;
             synced = true;
             dirty = false;
             emit("changed", Value::Null);
@@ -1667,19 +1757,36 @@ async fn run() -> Result<()> {
                 });
             }
         },
-        None=>{
-            reconnect_now = true;
-        }
+        None=>disconnect!(),
         },
         line=lines.next_line()=>{
         let Some(line)=line? else{return Ok(())};
         let q:Value=serde_json::from_str(&line)?;
         let thread=inbox.peers.get(q["id"].as_str().unwrap_or("")).cloned();
-        if q["op"]=="send" || q["op"]=="file" {
+        let op=q["op"].as_str().unwrap_or("").to_owned();
+        let ordered=matches!(op.as_str(),"send"|"file");
+        if ordered || ACTIONS.contains(&op.as_str()) {
             match thread {
-                Some(t) => { let _ = out_tx.send((t, q)); }
+                Some(t) => {
+                    let tx = if ordered {&messages} else {&actions};
+                    let _ = tx.send((t, q));
+                }
                 None => emit("reply",json!({"seq":q["seq"],"error":"Hội thoại chưa sẵn sàng. Mở lại hội thoại rồi thử lại."})),
             }
+            continue;
+        }
+        if op=="typing" {
+            // Fire and forget: a late typing indicator is worthless, a stalled loop is not.
+            if let Some(Thread::Contact(s))=thread {
+                let action=if q["input"].as_bool().unwrap_or(true) {typing_message::Action::Started} else {typing_message::Action::Stopped};
+                let mut m=client.clone();
+                tokio::task::spawn_local(async move{
+                    let ts=now();
+                    let tm=TypingMessage{timestamp:Some(ts),action:Some(action as i32),group_id:None};
+                    let _=tokio::time::timeout(Duration::from_secs(5),m.send_message(s,ContentBody::TypingMessage(tm),ts)).await;
+                });
+            }
+            reply(&q,Value::Null);
             continue;
         }
         if q["op"]=="signalMedia" || q["op"]=="save" {
@@ -1741,11 +1848,11 @@ async fn run() -> Result<()> {
         emit("relink",if matches!(remote,Ok(Ok(()))){json!("Liên kết lại Signal bằng mã QR")}else{json!("Đã đăng xuất cục bộ. Hãy gỡ Sam-AIO trong Thiết bị đã liên kết trên điện thoại.")});
         return Ok(())
         }
-        match inbox.request(&mut client,&q).await{
-        Ok(data)=>reply(&q,data),
-        Err(_) if q["op"]=="newPeer"=>emit("reply",json!({"seq":q["seq"],"error":"Không tra được Signal. Kiểm tra tên đầy đủ có đuôi số hoặc số điện thoại quốc tế."})),
-        Err(_) if q["op"]=="edit"=>emit("reply",json!({"seq":q["seq"],"error":"Signal chưa lưu được bản sửa. Kiểm tra kết nối và xem tin gốc còn có thể sửa không."})),
-        Err(_)=>emit("reply",json!({"seq":q["seq"],"error":"Không thực hiện được thao tác Signal. Kiểm tra kết nối và thử lại."})),
+        // Group and lookup calls still run inline; cap them so reception resumes.
+        match tokio::time::timeout(Duration::from_secs(30),inbox.request(&mut client,&q)).await{
+        Ok(Ok(data))=>reply(&q,data),
+        _ if op=="newPeer"=>emit("reply",json!({"seq":q["seq"],"error":"Không tra được Signal. Kiểm tra tên đầy đủ có đuôi số hoặc số điện thoại quốc tế."})),
+        _=>emit("reply",json!({"seq":q["seq"],"error":"Không thực hiện được thao tác Signal. Kiểm tra kết nối và thử lại."})),
         }
         }
         }
@@ -1910,6 +2017,39 @@ mod tests {
             store.close().await?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn resend_keeps_client_timestamp() {
+        let ts = now() - 60_000;
+        assert_eq!(send_ts(&json!({"detail": {"clientTs": ts}})), ts);
+        let stale = now() - 2 * 24 * 3600 * 1000;
+        assert!(send_ts(&json!({"detail": {"clientTs": stale}})).abs_diff(now()) < 5_000);
+        assert!(send_ts(&json!({})).abs_diff(now()) < 5_000);
+    }
+
+    #[tokio::test]
+    async fn stored_copy_marks_message_sent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (store, db) = database(&dir.path().join("sent.db"), "test").await?;
+        let t = Thread::Contact(contact(2));
+        store.save_message(&t, sample(500)).await?;
+        let stored = store.message(&t, 500).await?;
+        assert!(own_copy(stored.as_ref(), contact(1), Some("message 500")));
+        assert!(!own_copy(stored.as_ref(), contact(1), Some("other text")));
+        assert!(!own_copy(stored.as_ref(), contact(3), Some("message 500")));
+        assert!(!own_copy(store.message(&t, 501).await?.as_ref(), contact(1), Some("message 500")));
+        db.close().await;
+        store.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_sleep_counts_as_clock_jump() {
+        let s = Duration::from_secs;
+        assert!(!slept(s(40), s(40)), "busy loop");
+        assert!(!slept(s(15), s(15)));
+        assert!(slept(s(600), s(15)), "macOS sleep");
     }
 
     #[test]

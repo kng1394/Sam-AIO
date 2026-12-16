@@ -1,0 +1,29 @@
+name: signal-ci
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Frontend type check and build
+        run: |
+          npm ci
+          npx tsc --noEmit -p .
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        run: brew install protobuf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: signal-worker
+      - name: Signal worker tests
+        run: cargo test --manifest-path signal-worker/Cargo.toml
+      - name: Signal worker release build
+        run: cargo build --release --manifest-path signal-worker/Cargo.toml

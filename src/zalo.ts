@@ -152,6 +152,7 @@ export class NativeChatView {
   private signalViewOnce = false;
   private bubbleCache = new Map<string, HTMLElement>();
   private sending = new Set<HTMLElement>();
+  private lastClientTs = 0;
   private unlistenDrop?: () => void;
   private unlistenWake?: () => void;
   private cacheHistory(id: string, rows: Message[]) {
@@ -2258,7 +2259,7 @@ export class NativeChatView {
     }
     if (!start && !before) {
       this.bubbleCache = rendered;
-      log.replaceChildren(target, ...this.sending);
+      log.replaceChildren(target, ...this.pendingBubbles());
     } else if (before) {
       for (const [key, el] of rendered) this.bubbleCache.set(key, el);
       // Preserve loaded media and active players when prepending a page.
@@ -2267,7 +2268,7 @@ export class NativeChatView {
       log.prepend(target);
     } else {
       for (const [key, el] of rendered) this.bubbleCache.set(key, el);
-      log.append(target, ...this.sending);
+      log.append(target, ...this.pendingBubbles());
     }
     if (this.chatMedia) {
       this.chatMedia.prune();
@@ -4559,6 +4560,7 @@ export class NativeChatView {
     if (this.platform === "telegram") return this.send(true, { paths });
     const name = paths[0].split("/").pop() || "tệp";
     const pending = node("div", "z-bubble mine z-sending", paths.length > 1 ? "Đang gửi " + paths.length + " tệp…" : "Đang gửi " + name + "…");
+    pending.dataset.thread = id;
     const log = this.get(".z-log");
     this.sending.add(pending);
     log.append(pending);
@@ -4567,7 +4569,7 @@ export class NativeChatView {
       if (this.platform === "zalo") await this.call("zTools", { id, detail: { action: "files", paths } });
       else if (this.platform === "signal") {
         // Signal allows 10 attachments per message.
-        for (let i = 0; i < paths.length; i += 10) await this.call("file", { id, detail: { paths: paths.slice(i, i + 10) } });
+        for (let i = 0; i < paths.length; i += 10) await this.call("file", { id, detail: { paths: paths.slice(i, i + 10), clientTs: this.nextClientTs() } });
       } else {
         // WhatsApp sends one file per message.
         for (const path of paths) await this.call("file", { id, detail: { paths: [path] } });
@@ -4588,12 +4590,14 @@ export class NativeChatView {
     const telegramFile = file && this.platform === "telegram";
     if (telegramFile && this.telegramTransfer) return;
     const replyTarget = !file ? this.replyTarget : undefined;
+    const clientTs = this.platform === "signal" ? this.nextClientTs() : 0;
     const detail = this.platform === "telegram" ? {mid:replyTarget?.mid,...telegramOptions}
       : this.platform === "whatsapp" && replyTarget ? {mid:replyTarget.mid}
       : this.platform === "signal" ? {
           ...( !file && replyTarget ? {replyTs:replyTarget.ts,replyAuthor:replyTarget.from === "me" ? undefined : replyTarget.from,replyText:replyTarget.text} : {} ),
           ...( this.signalExpire ? {expire:this.signalExpire} : {} ),
           ...( file && this.signalViewOnce ? {viewOnce:true} : {} ),
+          clientTs,
         }
       : !file ? this.extra?.sendData(text) : undefined;
     if (telegramFile) {
@@ -4606,6 +4610,8 @@ export class NativeChatView {
     let pending: HTMLElement | undefined;
     if (!file && this.platform === "signal" && this.current === id) {
       pending = node("div", "z-bubble mine z-sending", "");
+      pending.dataset.thread = id;
+      pending.dataset.ts = String(clientTs);
       pending.append(node("p", "", text));
       pending.append(node("small", "", this.clock(Date.now())));
       const log = this.get(".z-log");
@@ -4622,7 +4628,11 @@ export class NativeChatView {
       if (replyTarget && replyTarget === this.replyTarget) this.setReply();
       void this.refresh(false);
     } catch (e) {
-      if (!file && this.ready) {
+      if (pending) {
+        // The text may already be out; keep it here with a resend that reuses its timestamp.
+        this.markFailed(pending, id, text, detail!);
+        pending = undefined;
+      } else if (!file && this.ready) {
         if (id === this.current) this.input.value = text + this.input.value;
         else this.drafts.set(id, text + (this.drafts.get(id) || ""));
       }
@@ -4641,6 +4651,49 @@ export class NativeChatView {
         this.get(".tg-progress").textContent = "";
       }
     }
+  }
+  /** Signal timestamps double as message ids, so keep them unique per send. */
+  private nextClientTs() {
+    this.lastClientTs = Math.max(Date.now(), this.lastClientTs + 1);
+    return this.lastClientTs;
+  }
+  /** Sending or failed bubbles of the open chat whose message has not arrived in history yet. */
+  private pendingBubbles() {
+    const shown = new Set(this.messages.filter(m => m.from === "me").map(m => String(m.ts)));
+    for (const bubble of this.sending) {
+      if (bubble.dataset.ts && shown.has(bubble.dataset.ts)) {
+        this.sending.delete(bubble);
+        bubble.remove();
+      }
+    }
+    return [...this.sending].filter(bubble => !bubble.dataset.thread || bubble.dataset.thread === this.current);
+  }
+  private markFailed(bubble: HTMLElement, id: string, text: string, detail: object) {
+    bubble.classList.replace("z-sending", "z-failed");
+    const bar = node("div", "z-failed-bar", "⚠ Chưa gửi được · ");
+    const retry = document.createElement("button");
+    retry.textContent = "Gửi lại";
+    const discard = document.createElement("button");
+    discard.textContent = "Bỏ";
+    retry.onclick = async () => {
+      bar.remove();
+      bubble.classList.replace("z-failed", "z-sending");
+      try {
+        await this.call("send", { id, text, detail });
+        this.sending.delete(bubble);
+        bubble.remove();
+        void this.refresh(false);
+      } catch (e) {
+        this.error(e);
+        this.markFailed(bubble, id, text, detail);
+      }
+    };
+    discard.onclick = () => {
+      this.sending.delete(bubble);
+      bubble.remove();
+    };
+    bar.append(retry, discard);
+    bubble.append(bar);
   }
   hide() {
     this.root.hidden = true;

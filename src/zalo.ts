@@ -151,7 +151,7 @@ export class NativeChatView {
   private signalExpire = 0;
   private signalViewOnce = false;
   private bubbleCache = new Map<string, HTMLElement>();
-  private sending = new Set<HTMLElement>();
+  private sending = new Map<HTMLElement, {chat: string; ts?: number}>();
   private unlistenDrop?: () => void;
   private unlistenWake?: () => void;
   private cacheHistory(id: string, rows: Message[]) {
@@ -742,7 +742,7 @@ export class NativeChatView {
           } else if (event === "reply") {
             const req = this.pending.get(data.seq);
             this.pending.delete(data.seq);
-            if (data.error) req?.reject(new Error(data.error));
+            if (data.error) req?.reject(Object.assign(new Error(data.error), {unconfirmed: !!data.unconfirmed}));
             else if (req?.parts) req.resolve(new Blob(req.parts,{type:data.data.mime}));
             else req?.resolve(data.data);
           } else if (event === "ready") {
@@ -2258,7 +2258,7 @@ export class NativeChatView {
     }
     if (!start && !before) {
       this.bubbleCache = rendered;
-      log.replaceChildren(target, ...this.sending);
+      log.replaceChildren(target, ...this.pendingBubbles());
     } else if (before) {
       for (const [key, el] of rendered) this.bubbleCache.set(key, el);
       // Preserve loaded media and active players when prepending a page.
@@ -2267,7 +2267,7 @@ export class NativeChatView {
       log.prepend(target);
     } else {
       for (const [key, el] of rendered) this.bubbleCache.set(key, el);
-      log.append(target, ...this.sending);
+      log.append(target, ...this.pendingBubbles());
     }
     if (this.chatMedia) {
       this.chatMedia.prune();
@@ -4552,6 +4552,50 @@ export class NativeChatView {
     this.head("Chọn cuộc trò chuyện");
   }
 
+  /** Pending bubbles of the open chat; drops those whose real message has arrived. */
+  private pendingBubbles() {
+    const sent = new Set(this.messages.filter(m => m.from === "me").map(m => m.ts));
+    const out: HTMLElement[] = [];
+    for (const [el, p] of this.sending) {
+      if (p.ts && sent.has(p.ts)) { this.sending.delete(el); el.remove(); }
+      else if (p.chat === this.current) out.push(el);
+    }
+    return out;
+  }
+  /** Signal text send. One timestamp per message, reused by every retry. */
+  private async signalSend(id: string, text: string, detail: object) {
+    const ts = Date.now();
+    const el = node("div", "z-bubble mine z-sending", "");
+    el.append(node("p", "", text), node("small", "", this.clock(ts)));
+    this.sending.set(el, {chat: id, ts});
+    if (this.current === id) {
+      const log = this.get(".z-log");
+      log.append(el);
+      log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+    }
+    const deliver = async () => {
+      el.querySelector(".z-retry")?.remove();
+      el.classList.replace("z-unconfirmed", "z-sending");
+      try {
+        await this.call("send", { id, text, detail: {...detail, ts} });
+        // The refresh swaps in the real message; this is only a fallback.
+        window.setTimeout(() => { if (this.sending.delete(el)) el.remove(); }, 15000);
+        void this.refresh(false);
+      } catch (e) {
+        if (!(e as {unconfirmed?: boolean}).unconfirmed) {
+          this.sending.delete(el);
+          el.remove();
+          throw e;
+        }
+        el.classList.replace("z-sending", "z-unconfirmed");
+        const retry = node("button", "z-retry", "⚠ Chưa xác nhận · Gửi lại");
+        retry.type = "button";
+        retry.onclick = () => void deliver().catch(this.error);
+        el.append(retry);
+      }
+    };
+    await deliver();
+  }
   /** Files dropped or pasted into the composer, routed per platform. */
   private async sendPaths(paths: string[]) {
     const id = this.current;
@@ -4560,7 +4604,7 @@ export class NativeChatView {
     const name = paths[0].split("/").pop() || "tệp";
     const pending = node("div", "z-bubble mine z-sending", paths.length > 1 ? "Đang gửi " + paths.length + " tệp…" : "Đang gửi " + name + "…");
     const log = this.get(".z-log");
-    this.sending.add(pending);
+    this.sending.set(pending, {chat: id});
     log.append(pending);
     log.scrollTop = log.scrollHeight;
     try {
@@ -4603,15 +4647,18 @@ export class NativeChatView {
       this.get(".tg-cancel").hidden = false;
     }
     if (!file) { this.pauseTyping(); this.input.value = ""; }
-    let pending: HTMLElement | undefined;
-    if (!file && this.platform === "signal" && this.current === id) {
-      pending = node("div", "z-bubble mine z-sending", "");
-      pending.append(node("p", "", text));
-      pending.append(node("small", "", this.clock(Date.now())));
-      const log = this.get(".z-log");
-      this.sending.add(pending);
-      log.append(pending);
-      log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+    if (!file && this.platform === "signal") {
+      try {
+        await this.signalSend(id, text, detail ?? {});
+        if (replyTarget && replyTarget === this.replyTarget) this.setReply();
+      } catch (e) {
+        if (this.ready) {
+          if (id === this.current) this.input.value = text + this.input.value;
+          else this.drafts.set(id, text + (this.drafts.get(id) || ""));
+        }
+        this.error(e);
+      }
+      return;
     }
     try {
       if(file&&this.extra)await this.call("zTools",{id,detail:{action:"files"}});
@@ -4628,10 +4675,6 @@ export class NativeChatView {
       }
       if (String(e) !== "Error: Đã hủy chọn tệp") this.error(e);
     } finally {
-      if (pending) {
-        this.sending.delete(pending);
-        pending.remove();
-      }
       if (file && this.platform === "signal") this.syncInfo("");
       if (telegramFile) {
         this.telegramTransfer = false;

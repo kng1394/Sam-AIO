@@ -1,0 +1,15 @@
+# dependencies
+node_modules/
+
+# frontend build output (vite -> dist, referenced by tauri.conf.json frontendDist)
+dist/
+
+# rust/tauri build cache (several GB)
+src-tauri/target/
+
+# macOS noise
+.DS_Store
+
+# logs
+*.log
+/signal-worker/target/

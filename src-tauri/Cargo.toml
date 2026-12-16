@@ -1,0 +1,50 @@
+[package]
+name = "localchat"
+version = "0.2.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+protoc-bin-vendored = "3"
+
+[dependencies]
+tempfile = "3"
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+chrono = "0.4"
+url = "2"
+
+zalo-app = { path = "zalux/zalo-app" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+whatsapp-rust = { git = "https://github.com/homun-app/wa-rs.git", rev = "e3057894597991abd265eb672fa5fa5f4ea5d364", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-native", "ureq-client", "ring"] }
+qrcode = "0.14"
+base64 = "0.22"
+mime_guess = "2"
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+whatsapp-rust-sqlite-storage = { git = "https://github.com/homun-app/wa-rs.git", rev = "e3057894597991abd265eb672fa5fa5f4ea5d364", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+anyhow = "1"
+grammers-client = "=0.12.0"
+grammers-session = { version = "=0.12.0", default-features = false, features = ["serde"] }
+aes-gcm = "0.10"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+lopdf = { version = "0.48", default-features = false }
+csv = "1"
+regex = "1"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+uuid = {version = "1", features = ["v4"] }
+sha1 = "0.10"
+sha2 = "0.10"
+webp = { version = "0.3", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSDictionary"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

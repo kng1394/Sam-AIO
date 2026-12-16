@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sam-AIO</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="ambient-glow glow-1"></div>
+    <div class="ambient-glow glow-2"></div>
+
+    <div id="app">
+      <!-- Cột 1: Thanh điều hướng bên trái -->
+      <aside class="rail glass-surface">
+        <div id="account-list" class="rail-list"></div>
+        <div class="rail-bottom">
+          <button id="btn-add-account" class="rail-btn text-btn" title="Thêm ứng dụng hoặc tài khoản mới" aria-label="Thêm tài khoản"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></button>
+          <button id="btn-open-tools" class="rail-btn text-btn tool-trigger" title="Mở bộ công cụ Sam-Tool" aria-label="Sam-Tool"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></button>
+          <button id="btn-toggle-note" class="rail-btn" aria-pressed="false" aria-label="Ghi chú nhanh" title="Bật/tắt Ghi chú nhanh"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14a1 1 0 0 1 1 1v11l-6 6H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 21v-6h6M8 8h8M8 12h5"/></svg></button>
+        </div>
+      </aside>
+
+      <!-- Cột 2: Hộp thư hợp nhất -->
+      <aside id="inbox-panel" class="inbox-col glass-surface hidden">
+        <div class="col-header">
+          <span>Hộp thư chung</span>
+          <span id="unread-total" class="badge">0</span>
+        </div>
+        <div id="unified-list" class="unified-list">
+          <div class="empty-hint">Không có tin nhắn chưa đọc</div>
+        </div>
+      </aside>
+
+      <!-- Khung trung tâm: Webview Chat hoặc Sam-Tool -->
+      <main id="center-stage" class="viewport-placeholder">
+        <span id="placeholder-text">Chọn ứng dụng bên trái để bắt đầu</span>
+
+        
+        <!-- Trang Sam-Tool tích hợp sẵn -->
+        <section id="sam-tool-view" class="sam-tool hidden">
+          <header class="st-topbar">
+            <div class="st-brand">
+              <div class="st-logo">ST</div>
+              <div>
+                <h1>Sam-Tool</h1>
+                <p>Bộ công cụ đa năng • Ảnh và tài liệu được xử lý trên máy</p>
+              </div>
+            </div>
+            <div class="st-controls">
+              <div class="st-search-wrap">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                </svg>
+                <input spellcheck="false" id="st-search" type="text" placeholder="Tìm công cụ (ví dụ: JSON, QR, đọc số, nén ảnh, mật khẩu...)" />
+              </div>
+              <button id="st-toggle-inbox" class="st-chip-btn" title="Thu gọn hoặc mở rộng cột Hộp thư chung">Hiện hộp thư</button>
+            </div>
+          </header>
+
+          <nav id="st-categories" class="st-categories"></nav>
+
+          <!-- Khu vực thao tác công cụ đang chọn -->
+          <div id="st-workspace" class="st-workspace hidden">
+            <div class="st-ws-header">
+              <div>
+                <span id="st-ws-cat" class="st-ws-badge">Danh mục</span>
+                <h2 id="st-ws-title">Tên công cụ</h2>
+                <p id="st-ws-desc">Mô tả công cụ</p>
+              </div>
+              <button id="st-ws-close" class="st-close-btn">← Quay lại danh sách</button>
+            </div>
+            <div id="st-ws-body" class="st-ws-body"></div>
+          </div>
+
+          <!-- Lưới danh sách công cụ -->
+          <div id="st-grid-wrap" class="st-grid-wrap">
+            <div id="st-grid" class="st-grid"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Ghi chú nhanh (SQLite) -->
+      <aside id="note-panel" class="note-col glass-surface hidden">
+        <div class="col-header">
+          <span>Ghi chú nhanh</span>
+          <span class="sub-tag" id="note-count">0</span>
+        </div>
+        <div class="note-composer">
+          <textarea spellcheck="false" id="note-input" rows="3" placeholder="Dán (Cmd+V) tin nhắn hoặc nội dung cần lưu..."></textarea>
+          <div class="composer-actions">
+            <select id="note-source">
+              <option value="Zalo">Zalo</option>
+              <option value="Telegram">Telegram</option>
+              <option value="WhatsApp">WhatsApp</option>
+              <option value="Viber">Viber</option>
+              <option value="Signal">Signal</option>
+              <option value="QQMail">QQMail</option>
+              <option value="Google Drive">Google Drive</option>
+              <option value="Gemini">Gemini</option>
+              <option value="DeepSeek">DeepSeek</option>
+              <option value="ChatGPT">ChatGPT</option>
+              <option value="Sam-Tool">Sam-Tool</option>
+              <option value="Ghi chú">Ghi chú</option>
+            </select>
+            <button id="btn-save-note">Lưu ghi chú</button>
+          </div>
+        </div>
+        <input spellcheck="false" id="note-search" class="note-search" type="text" placeholder="Tìm nhanh trong ghi chú..." />
+        <div id="note-list" class="note-list"></div>
+      </aside>
+    </div>
+
+    <!-- Hộp thoại thêm tài khoản / ứng dụng -->
+    <dialog id="remove-modal" class="modal glass-surface" aria-labelledby="remove-title">
+      <h3 id="remove-title"></h3>
+      <p>Chỉ gỡ profile khỏi Sam-AIO. Tài khoản trên dịch vụ và dữ liệu đã lưu trên máy vẫn được giữ.</p>
+      <p role="alert"></p>
+      <div class="modal-actions">
+        <button class="btn-ghost" autofocus>Hủy</button>
+        <button class="btn-primary">Gỡ profile</button>
+      </div>
+    </dialog>
+
+    <dialog id="add-modal" class="modal glass-surface">
+      <form method="dialog" id="add-form">
+        <h3>Thêm ứng dụng / tài khoản</h3>
+        <label>Nền tảng</label>
+        <select id="new-platform">
+          <optgroup label="Nhắn tin & Thư điện tử">
+            <option value="zalo">Zalo</option>
+            <option value="telegram">Telegram</option>
+            <option value="whatsapp">WhatsApp</option>
+            <option value="messenger">FB Messenger</option>
+            
+            <option value="signal">Signal (Native)</option>
+            <option value="qqmail_cli">QQ Mail</option>
+          </optgroup>
+          <optgroup label="Trí tuệ nhân tạo & Lưu trữ">
+            <option value="gemini">Gemini Web</option>
+            <option value="deepseek">DeepSeek Web</option>
+            <option value="chatgpt">ChatGPT Web</option>
+            <option value="gdrive">Google Drive</option>
+          </optgroup>
+        </select>
+        <label>Tên gợi nhớ (ví dụ: Zalo Công việc, Gemini Pro)</label>
+        <input spellcheck="false" id="new-name" type="text" required placeholder="Nhập tên hiển thị..." />
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-modal" class="btn-ghost">Hủy bỏ</button>
+          <button type="submit" class="btn-primary">Tạo phiên riêng</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
